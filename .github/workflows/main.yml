@@ -1,0 +1,84 @@
+name: Secure-RDP
+on:
+  workflow_dispatch:
+
+jobs:
+  rdp-job:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+
+    - name: Enable RDP & Firewall Rule
+      run: |
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+        
+        netsh advfirewall firewall delete rule name="RDP-Tailscale" > $null 2>&1
+        netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+        
+        Restart-Service -Name TermService -Force
+
+    - name: Create RDP Login User
+      id: creds
+      run: |
+        Add-Type -AssemblyName System.Security
+        $chars = @{
+          Upper   = [char[]](65..90)
+          Lower   = [char[]](97..122)
+          Number  = [char[]](48..57)
+          Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+        }
+        $pwd = -join (
+            $chars.Upper   | Get-Random -Count 4 +
+            $chars.Lower   | Get-Random -Count 4 +
+            $chars.Number  | Get-Random -Count 4 +
+            $chars.Special | Get-Random -Count 4 |
+            Sort-Object {Get-Random}
+        )
+        $secPwd = ConvertTo-SecureString $pwd -AsPlainText -Force
+        
+        if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+          New-LocalUser -Name "RDP" -Password $secPwd -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+        }
+        
+        echo "PASSWORD=$pwd" >> $env:GITHUB_OUTPUT
+
+    - name: Install Tailscale
+      run: |
+        $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+        $installer = "$env:TEMP\ts.msi"
+        Invoke-WebRequest -Uri $url -OutFile $installer
+        Start-Process msiexec.exe -ArgumentList "/i `"$installer`" /quiet /norestart" -Wait
+        Remove-Item $installer -Force
+
+    - name: Auth & Fetch Tailscale IP
+      id: ts
+      run: |
+        & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=WinRunner-$env:GITHUB_RUN_ID
+        
+        Start-Sleep 10
+        $ip = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 | Select-Object -First 1
+        
+        echo "IP=$ip" >> $env:GITHUB_OUTPUT
+
+    - name: Show RDP Connection Info
+      run: |
+        Write-Host ""
+        Write-Host "==========================="
+        Write-Host "  RDP ACCESS INFORMATION   "
+        Write-Host "==========================="
+        Write-Host "Tailscale IP: ${{ steps.ts.outputs.IP }}"
+        Write-Host "Username: RDP"
+        Write-Host "Password: ${{ steps.creds.outputs.PASSWORD }}"
+        Write-Host "===========================`n"
+
+    - name: Keep Runner Online
+      run: |
+        while ($true) {
+          Write-Host "RDP Active: $((Get-Date))"
+          Start-Sleep -Seconds 300
+        }
